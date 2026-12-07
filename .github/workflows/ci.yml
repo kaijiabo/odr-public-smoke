@@ -1,0 +1,9 @@
+name: CI
+on:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: [self-hosted, ondemand, linux-x64-2cpu]
+    timeout-minutes: 5
+    steps:
+      - run: echo "This job must never start on an on-demand runner; the controller refuses public repositories."

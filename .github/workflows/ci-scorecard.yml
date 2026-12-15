@@ -1,0 +1,440 @@
+name: ci-scorecard
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Which benchmark suite to run
+        required: true
+        type: choice
+        options:
+          - start_probes
+          - hardware
+          - cache
+          - runson_builds
+          - pr1913_builds
+      runner_label:
+        description: Runner label (blink-4vcpu or ubuntu-latest)
+        required: true
+        type: string
+      side:
+        description: Scorecard side (blinkvm or github)
+        required: true
+        type: string
+      pair_id:
+        description: Shared pair identifier linking simultaneous BlinkVM and GitHub runs
+        required: true
+        type: string
+      wave:
+        description: Wave identifier (e.g. baseline, wave1, wave2)
+        required: false
+        default: baseline
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CI_SCORECARD_SIDE: ${{ inputs.side }}
+  CI_SCORECARD_LABEL: ${{ inputs.runner_label }}
+  SCORECARD_PAIR_ID: ${{ inputs.pair_id }}
+  SCORECARD_WAVE: ${{ inputs.wave }}
+  # Pinned RunsOn benchmark-hub commits
+  SPOTIFY_PLAYER_SHA: 7dc9d17a7bf5671eb6129fdf9127729f659637fc
+  OPENCODE_SHA: 08fb47373509ba64b13441061314eeacf4264f51
+  POSTHOG_SHA: ba81ecf8f5bccbaee4ec5a1613780e0acfd7585b
+  # Pinned PR #1913 commits
+  RIPGREP_SHA: 669cb4c755db20b26c3af3d923c042ae224c7496
+  REACT_DEV_SHA: 3d9862bce9612a3aefb110d6e1f623e907e8bce2
+  FZF_SHA: c7bf2b8eea25952dd257a466c0afa72faae206fb
+  NEXT_TELEMETRY_DISABLED: "1"
+
+jobs:
+  # ── 1. Start / queue latency probes (3 jobs = 12 vCPU max on BlinkVM) ─────
+  start-probe:
+    if: inputs.suite == 'start_probes'
+    name: start-probe (${{ matrix.n }})
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3]
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scorecard
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Record runner facts
+        run: |
+          node .github/scorecard/bench.mjs meta
+          node .github/scorecard/bench.mjs record probe.ok 1 --unit count --detail '{"probe":${{ matrix.n }}}'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rows-start-probe-${{ matrix.n }}
+          path: |
+            ${{ runner.temp }}/ci-scorecard/rows.jsonl
+            ${{ runner.temp }}/ci-scorecard/machine.json
+          if-no-files-found: warn
+
+  # ── 2. Hardware: PassMark + sysbench + fio ────────────────────────────────
+  hardware:
+    if: inputs.suite == 'hardware'
+    name: hardware (passmark, sysbench, fio)
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scorecard
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Runner facts
+        run: node .github/scorecard/bench.mjs meta
+      - name: Install sysbench, fio, unzip
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sysbench fio unzip
+      - name: CPU (sysbench)
+        run: node .github/scorecard/bench.mjs sysbench --seconds 20
+      - name: Install PassMark PerformanceTest V11
+        id: install-passmark
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          if ! grep -q 'libncurses.so.5' <<< "$(ldconfig -p)"; then
+            echo "deb [trusted=yes] http://security.ubuntu.com/ubuntu focal-security main universe" | sudo tee /etc/apt/sources.list.d/focal-security.list >/dev/null
+            sudo apt-get update -qq || true
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libncurses5 libtinfo5
+          fi
+          tmp=$(mktemp -d)
+          curl -fsSL -A "Mozilla/5.0 (X11; Linux x86_64)" -o "$tmp/pt.zip" \
+            "https://www.passmark.com/downloads/PerformanceTest_Linux_x86-64_V11.zip"
+          unzip -q -o "$tmp/pt.zip" -d "$tmp"
+          bin=$(find "$tmp" -type f -name "PerformanceTest_Linux_x86-64" | head -n 1)
+          test -n "$bin"
+          mkdir -p /tmp/PerformanceTest
+          install -m 0755 "$bin" /tmp/PerformanceTest/pt_linux
+          rm -rf "$tmp"
+      - name: CPU (PassMark single + multi)
+        if: steps.install-passmark.outcome == 'success'
+        continue-on-error: true
+        run: node .github/scorecard/bench.mjs passmark
+      - name: Disk (fio in workspace)
+        run: |
+          node .github/scorecard/bench.mjs fio --dir "$GITHUB_WORKSPACE/fio-bench" --seconds 20
+          rm -rf "$GITHUB_WORKSPACE/fio-bench"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rows-hardware
+          path: |
+            ${{ runner.temp }}/ci-scorecard/rows.jsonl
+            ${{ runner.temp }}/ci-scorecard/machine.json
+          if-no-files-found: warn
+
+  # ── 3. Cache: 4 GiB actions/cache save + restore ──────────────────────────
+  cache:
+    if: inputs.suite == 'cache'
+    name: cache (4 GiB save & restore)
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scorecard
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Runner facts
+        run: node .github/scorecard/bench.mjs meta
+      - name: Write deterministic 4 GiB cache payload
+        run: |
+          node .github/scorecard/bench.mjs payload --dir "$GITHUB_WORKSPACE/payload"
+          node .github/scorecard/bench.mjs stamp save-start
+      - uses: actions/cache/save@v4
+        with:
+          path: payload
+          key: ci-scorecard-${{ inputs.wave }}-${{ inputs.pair_id }}-${{ inputs.side }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Drop payload and start restore timer
+        run: |
+          node .github/scorecard/bench.mjs stamp save-end
+          rm -rf "$GITHUB_WORKSPACE/payload"
+          node .github/scorecard/bench.mjs stamp restore-start
+      - uses: actions/cache/restore@v4
+        with:
+          path: payload
+          key: ci-scorecard-${{ inputs.wave }}-${{ inputs.pair_id }}-${{ inputs.side }}-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+      - name: Verify SHA-256 and record cache timings
+        run: |
+          node .github/scorecard/bench.mjs stamp restore-end
+          node .github/scorecard/bench.mjs verify-payload --dir "$GITHUB_WORKSPACE/payload"
+          node .github/scorecard/bench.mjs span cache.save_s --from save-start --to save-end --bytes 4294967296
+          node .github/scorecard/bench.mjs span cache.restore_s --from restore-start --to restore-end --bytes 4294967296
+          rm -rf "$GITHUB_WORKSPACE/payload"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rows-cache
+          path: |
+            ${{ runner.temp }}/ci-scorecard/rows.jsonl
+            ${{ runner.temp }}/ci-scorecard/machine.json
+          if-no-files-found: warn
+
+  # ── 4. RunsOn 3 cold builds (3 parallel jobs = 12 vCPU on BlinkVM) ────────
+  runson-rust:
+    if: inputs.suite == 'runson_builds'
+    name: runson-rust (spotify-player cold)
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 55
+    env:
+      CARGO_TERM_COLOR: never
+      RUST_FEATURES: "rodio-backend,media-control,image,notify,fzf"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scorecard
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Runner facts
+        run: node .github/scorecard/bench.mjs meta
+      - name: Isolate Cargo cache (cold build)
+        run: |
+          echo "CARGO_HOME=$RUNNER_TEMP/cargo-home" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/cargo-home"
+      - name: Checkout spotify-player (pinned)
+        run: |
+          mkdir -p work && cd work
+          git init -q
+          git remote add origin https://github.com/aome510/spotify-player.git
+          git fetch -q --depth=1 origin "$SPOTIFY_PLAYER_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SPOTIFY_PLAYER_SHA"
+      - name: System packages and Rust 1.98.1 toolchain (untimed)
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            build-essential pkg-config libssl-dev libasound2-dev libdbus-1-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/cargo-home/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$RUNNER_TEMP/cargo-home/bin:$PATH"
+          rustup toolchain install 1.98.1 --profile minimal --component clippy,rustfmt
+          rustup default 1.98.1
+          rustc --version
+          cargo --version
+      - name: Cold build (fmt + test + clippy)
+        run: |
+          node .github/scorecard/bench.mjs stamp rust-start
+          node .github/scorecard/bench.mjs time build.runson.rust.fmt --cwd work -- cargo fmt --all -- --check
+          node .github/scorecard/bench.mjs time build.runson.rust.test --cwd work -- cargo test --no-default-features --features "$RUST_FEATURES"
+          node .github/scorecard/bench.mjs time build.runson.rust.clippy --cwd work -- cargo clippy --no-default-features --features "$RUST_FEATURES" -- -D warnings
+          node .github/scorecard/bench.mjs time build.runson.rust.clippy_nofeat --cwd work -- cargo clippy --no-default-features -- -D warnings
+          node .github/scorecard/bench.mjs stamp rust-end
+          node .github/scorecard/bench.mjs span build.runson.rust.cold --from rust-start --to rust-end
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rows-runson-rust
+          path: |
+            ${{ runner.temp }}/ci-scorecard/rows.jsonl
+            ${{ runner.temp }}/ci-scorecard/machine.json
+          if-no-files-found: warn
+
+  runson-ts:
+    if: inputs.suite == 'runson_builds'
+    name: runson-ts (opencode cold)
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 55
+    env:
+      BUN_VERSION: 1.3.14
+      NODE_GYP_VERSION: 12.4.0
+      CI: "true"
+      OPENCODE_DISABLE_SHARE: "true"
+      TURBO_TELEMETRY_DISABLED: "1"
+      TYPECHECK_CONCURRENCY: "4"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scorecard
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Runner facts
+        run: node .github/scorecard/bench.mjs meta
+      - name: Isolate Bun caches and install pinned toolchain (untimed)
+        run: |
+          echo "BUN_INSTALL=$RUNNER_TEMP/bun" >> "$GITHUB_ENV"
+          echo "BUN_INSTALL_CACHE_DIR=$RUNNER_TEMP/bun-cache" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/bun/bin" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/bun/bin" "$RUNNER_TEMP/bun-cache"
+          curl -fsSL -o "$RUNNER_TEMP/bun.zip" \
+            "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-x64-baseline.zip"
+          unzip -q -j "$RUNNER_TEMP/bun.zip" "bun-linux-x64-baseline/bun" -d "$RUNNER_TEMP/bun/bin"
+          chmod +x "$RUNNER_TEMP/bun/bin/bun"
+          npm install -g --prefix "$RUNNER_TEMP/npm-global" "node-gyp@${NODE_GYP_VERSION}" >/dev/null
+          echo "$RUNNER_TEMP/npm-global/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bun/bin/bun" --version
+          node --version
+      - name: Checkout opencode (pinned)
+        run: |
+          mkdir -p work && cd work
+          git init -q
+          git remote add origin https://github.com/anomalyco/opencode.git
+          git fetch -q --depth=1 origin "$OPENCODE_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$OPENCODE_SHA"
+      - name: Cold bun install + turbo typecheck
+        run: |
+          node .github/scorecard/bench.mjs stamp ts-start
+          node .github/scorecard/bench.mjs time build.runson.ts.install --cwd work -- bash -eo pipefail -c '
+            for attempt in 1 2 3; do
+              if bun install; then exit 0; fi
+              echo "::warning::bun install attempt $attempt failed"
+              rm -rf "${BUN_INSTALL_CACHE_DIR:?}" node_modules
+              sleep $((attempt * 5))
+            done
+            exit 1
+          '
+          node .github/scorecard/bench.mjs time build.runson.ts.typecheck --cwd work -- bun turbo typecheck --concurrency="$TYPECHECK_CONCURRENCY" --cache=local:,remote:
+          node .github/scorecard/bench.mjs stamp ts-end
+          node .github/scorecard/bench.mjs span build.runson.ts.cold --from ts-start --to ts-end
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rows-runson-ts
+          path: |
+            ${{ runner.temp }}/ci-scorecard/rows.jsonl
+            ${{ runner.temp }}/ci-scorecard/machine.json
+          if-no-files-found: warn
+
+  runson-docker:
+    if: inputs.suite == 'runson_builds'
+    name: runson-docker (PostHog cold)
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 55
+    env:
+      DOCKER_BUILD_SUMMARY: "false"
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scorecard
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Runner facts
+        run: node .github/scorecard/bench.mjs meta
+      - name: Make disk room if < 40G free (untimed)
+        run: |
+          root=$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || true)
+          [ -d "$root" ] || root=/
+          free=$(df -BG --output=avail "$root" | tail -1 | tr -dc 0-9)
+          echo "free at $root: ${free}G"
+          if [ "$free" -lt 40 ]; then
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+            df -h "$root"
+          fi
+      - name: Fetch PostHog source (pinned, untimed)
+        run: |
+          mkdir -p posthog && cd posthog
+          git init -q
+          git remote add origin https://github.com/PostHog/posthog.git
+          git fetch -q --depth=1 --no-tags origin "$POSTHOG_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$POSTHOG_SHA"
+      - uses: docker/setup-buildx-action@v3
+      - name: Start PostHog Docker timer
+        run: node .github/scorecard/bench.mjs stamp docker-start
+      - uses: docker/build-push-action@v6
+        with:
+          context: posthog
+          outputs: type=cacheonly
+          provenance: false
+          sbom: false
+          no-cache: true
+      - name: Record PostHog Docker cold build time
+        run: |
+          node .github/scorecard/bench.mjs stamp docker-end
+          node .github/scorecard/bench.mjs span build.runson.docker.cold --from docker-start --to docker-end
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rows-runson-docker
+          path: |
+            ${{ runner.temp }}/ci-scorecard/rows.jsonl
+            ${{ runner.temp }}/ci-scorecard/machine.json
+          if-no-files-found: warn
+
+  # ── 5. PR #1913 builds (ripgrep, react.dev, fzf; cold + warm) ─────────────
+  pr1913-builds:
+    if: inputs.suite == 'pr1913_builds'
+    name: pr1913-builds (ripgrep, react.dev, fzf)
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scorecard
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Runner facts
+        run: node .github/scorecard/bench.mjs meta
+      - name: Rust toolchain 1.96.0 and ripgrep sources (untimed)
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install 1.96.0 --profile minimal
+          git init -q rg && git -C rg fetch -q --depth 1 https://github.com/BurntSushi/ripgrep "$RIPGREP_SHA" && git -C rg checkout -q FETCH_HEAD
+          cd rg && cargo +1.96.0 fetch --locked
+      - name: Rust release build, cold & warm
+        run: |
+          node .github/scorecard/bench.mjs time build.rust.cold --cwd rg -- cargo +1.96.0 build --release --locked --offline
+          touch rg/crates/core/main.rs
+          node .github/scorecard/bench.mjs time build.rust.warm --cwd rg -- cargo +1.96.0 build --release --locked --offline
+          rm -rf rg
+      - name: react.dev sources and dependencies (untimed)
+        run: |
+          git init -q site && git -C site fetch -q --depth 1 https://github.com/reactjs/react.dev "$REACT_DEV_SHA" && git -C site checkout -q FETCH_HEAD
+          command -v corepack >/dev/null || npm install -g corepack
+          corepack enable
+          cd site && yarn install --frozen-lockfile --non-interactive
+      - name: Next.js build, cold & warm
+        run: |
+          rm -rf site/.next
+          node .github/scorecard/bench.mjs time build.next.cold --cwd site -- ./node_modules/.bin/next build
+          node .github/scorecard/bench.mjs time build.next.warm --cwd site -- ./node_modules/.bin/next build
+          rm -rf site
+      - name: fzf sources and base images (untimed)
+        run: |
+          git init -q fzf && git -C fzf fetch -q --depth 1 https://github.com/junegunn/fzf "$FZF_SHA" && git -C fzf checkout -q FETCH_HEAD
+          cp .github/scorecard/Dockerfile.fzf fzf/Dockerfile.scorecard
+          docker pull -q golang:1.23.4-bookworm && docker pull -q debian:bookworm-slim
+          docker builder prune -af
+      - name: Docker multi-stage build, cold & warm
+        run: |
+          node .github/scorecard/bench.mjs time build.docker.cold -- docker build --progress=plain -f fzf/Dockerfile.scorecard -t ci-scorecard-fzf fzf
+          node .github/scorecard/bench.mjs time build.docker.warm -- docker build --progress=plain --build-arg "BUST=${{ github.run_id }}-warm" -f fzf/Dockerfile.scorecard -t ci-scorecard-fzf fzf
+          rm -rf fzf
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rows-pr1913-builds
+          path: |
+            ${{ runner.temp }}/ci-scorecard/rows.jsonl
+            ${{ runner.temp }}/ci-scorecard/machine.json
+          if-no-files-found: warn

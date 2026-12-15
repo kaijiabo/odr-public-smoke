@@ -67,6 +67,7 @@ function detectMachine() {
   let instanceType = null;
   let az = null;
   let lifecycle = null;
+  let amiId = null;
   let cloud = "unknown";
   // AWS IMDSv2
   try {
@@ -89,6 +90,7 @@ function detectMachine() {
       instanceType = getMeta("instance-type");
       az = getMeta("placement/availability-zone");
       lifecycle = getMeta("instance-life-cycle");
+      amiId = getMeta("ami-id");
     }
   } catch {}
   // Azure IMDS (GitHub-hosted runners)
@@ -140,6 +142,7 @@ function detectMachine() {
     instance_type: instanceType,
     az,
     lifecycle,
+    ami_id: amiId,
     runner_name: env.RUNNER_NAME ?? null,
     image_os: env.ImageOS ?? null,
     image_version: env.ImageVersion ?? null,
@@ -179,6 +182,7 @@ function makeRow(metric, unit, value, extra = {}) {
     instance_type: m.instance_type,
     az: m.az,
     lifecycle: m.lifecycle,
+    ami_id: m.ami_id ?? null,
     kernel: m.kernel,
     cache_backend: m.cache_backend,
     ...extra,
